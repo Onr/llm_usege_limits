@@ -1,0 +1,14 @@
+{
+  "name": "llm-usage-monitor",
+  "version": "1.0.0",
+  "description": "CLI monitor for LLM usage (Gemini, Claude, OpenAI)",
+  "main": "monitor.py",
+  "bin": {
+    "monitor": "monitor.py"
+  },
+  "scripts": {
+    "start": "python3 monitor.py"
+  },
+  "author": "Gemini CLI",
+  "license": "MIT"
+}

@@ -9,6 +9,12 @@ import re
 import shutil
 import urllib.request
 import urllib.parse
+import signal
+import pty
+import select
+import fcntl
+import termios
+import struct
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -312,25 +318,160 @@ def get_kilo_usage():
 
 # --- Copilot (GitHub) ---
 
-def get_copilot_usage():
+_COPILOT_USAGE_CACHE = {"at": 0.0, "value": None}
+
+
+def _run_copilot_slash_usage(timeout_s=25):
+    copilot_bin = shutil.which("copilot")
+    if not copilot_bin:
+        return None, "copilot CLI not found in PATH"
+
+    # /usage is a CLI slash command (not an LLM prompt). It only works in interactive mode.
+    # Use a PTY with a controlling terminal so Copilot's TUI actually renders.
+    argv = [
+        copilot_bin,
+        "--no-color",
+        "--no-mouse",
+        "--no-custom-instructions",
+        "--disable-builtin-mcps",
+        "--log-level",
+        "error",
+    ]
+
     try:
-        # Currently no public individual quota API, but we can check session usage
-        proc = subprocess.run(
-            ["copilot", "-p", "/usage", "--silent", "--allow-all", "--no-color"],
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        if proc.returncode == 0:
-            output = proc.stdout
-            import re
-            premium = re.search(r"Total usage est:\s+(\d+)\s+Premium", output)
-            return {
-                "status": "ok",
-                "usage": premium.group(1) if premium else "0",
-                "limit": "300 (Pro)" # Default for Pro users in 2026
-            }
-        return {"error": "Copilot usage check failed", "details": proc.stderr}
+        import fcntl, termios, struct, signal  # local import: optional deps for PTY sizing/termination
+    except Exception:
+        fcntl = termios = struct = signal = None
+
+    pid, master_fd = pty.fork()
+    if pid == 0:
+        try:
+            env = os.environ.copy()
+            env.setdefault("TERM", "xterm-256color")
+            # PTYs default to a 0x0 window size; Copilot's TUI won't render without a real size.
+            env.setdefault("COLUMNS", "140")
+            env.setdefault("LINES", "40")
+            os.execve(copilot_bin, argv, env)
+        except Exception:
+            os._exit(1)
+
+    if fcntl and termios and struct:
+        try:
+            fcntl.ioctl(master_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 140, 0, 0))
+        except Exception:
+            pass
+
+    buf = bytearray()
+    sent_usage = False
+    sent_exit = False
+    start = time.time()
+
+    def send(line: str):
+        try:
+            os.write(master_fd, (line + "\n").encode("utf-8"))
+            return True
+        except OSError:
+            return False
+
+    def child_exited():
+        try:
+            wpid, _ = os.waitpid(pid, os.WNOHANG)
+            return wpid == pid
+        except ChildProcessError:
+            return True
+
+    try:
+        while True:
+            if time.time() - start > timeout_s:
+                break
+
+            r, _, _ = select.select([master_fd], [], [], 0.2)
+            if r:
+                try:
+                    chunk = os.read(master_fd, 8192)
+                except OSError:
+                    break
+                if chunk:
+                    buf.extend(chunk)
+
+            # Copilot may take a few seconds to load its environment; wait a bit before sending.
+            ready = (b"Environment loaded" in buf) or ((time.time() - start) > 8)
+            if not sent_usage and ready:
+                sent_usage = send("/usage")
+
+            if sent_usage and (not sent_exit) and (b"Requests" in buf and b"Premium" in buf):
+                sent_exit = send("/exit")
+
+            if child_exited():
+                break
+
+        if not sent_exit:
+            send("/exit")
+
+        # Give it a moment to exit cleanly and flush output.
+        flush_deadline = time.time() + 5
+        while time.time() < flush_deadline and not child_exited():
+            r, _, _ = select.select([master_fd], [], [], 0.2)
+            if r:
+                try:
+                    chunk = os.read(master_fd, 8192)
+                except OSError:
+                    break
+                if chunk:
+                    buf.extend(chunk)
+
+        if not child_exited() and signal:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+            try:
+                os.waitpid(pid, 0)
+            except Exception:
+                pass
+
+        return buf.decode("utf-8", errors="ignore"), None
+    finally:
+        try:
+            os.close(master_fd)
+        except OSError:
+            pass
+
+
+def get_copilot_usage():
+    # Cache to avoid spawning copilot every refresh in --live mode.
+    now = time.time()
+    cached = _COPILOT_USAGE_CACHE.get("value")
+    if cached and (now - _COPILOT_USAGE_CACHE.get("at", 0)) < 120:
+        return cached
+
+    try:
+        output, err = _run_copilot_slash_usage(timeout_s=25)
+        if err:
+            result = {"error": "Copilot usage unavailable", "details": err}
+        else:
+            # Extract: "Requests  <N> Premium (14s)"
+            plain = output or ""
+            # Strip common terminal control sequences (CSI/OSC/DCS) so regex sees the text.
+            plain = re.sub(r"\x1b\][^\x07]*(?:\x07|\x1b\\)", "", plain)  # OSC
+            plain = re.sub(r"\x1bP.*?\x1b\\", "", plain, flags=re.S)        # DCS
+            plain = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", plain)          # CSI
+            plain = plain.replace("\r", "\n")
+            m = re.findall(r"Requests\s*:?\s*(\d+)\s+Premium(?:\s*\(([^)]+)\))?", plain)
+            if m:
+                usage, elapsed = m[-1][0], (m[-1][1] or "")
+                result = {
+                    "status": "ok",
+                    "usage": usage,
+                    "limit": "300 (est.)",
+                    "elapsed": elapsed,
+                }
+            else:
+                result = {"error": "Copilot usage parse failed", "details": shorten_error(plain, 200)}
+
+        _COPILOT_USAGE_CACHE["at"] = now
+        _COPILOT_USAGE_CACHE["value"] = result
+        return result
     except Exception as e:
         return {"error": "Failed to fetch Copilot usage", "details": str(e)}
 
