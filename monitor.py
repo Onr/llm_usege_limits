@@ -313,28 +313,73 @@ def get_claude_usage():
 
 # --- Gemini CLI ---
 
+GEMINI_CLIENT_ID = os.getenv("GEMINI_CLIENT_ID")
+GEMINI_CLIENT_SECRET = os.getenv("GEMINI_CLIENT_SECRET")
+
+def refresh_gemini_token(refresh_token):
+    """Refresh Gemini OAuth token using env-provided client credentials.
+
+    NOTE: We intentionally do not ship client secrets in this repo. To enable
+    refresh-token flow, set:
+      - GEMINI_CLIENT_ID
+      - GEMINI_CLIENT_SECRET
+    Otherwise, callers should fall back to `gcloud auth print-access-token`.
+    """
+    if not GEMINI_CLIENT_ID or not GEMINI_CLIENT_SECRET:
+        return None, None
+    url = "https://oauth2.googleapis.com/token"
+    body = {
+        "client_id": GEMINI_CLIENT_ID,
+        "client_secret": GEMINI_CLIENT_SECRET,
+        "refresh_token": refresh_token,
+        "grant_type": "refresh_token",
+    }
+    status, data = http_request(url, method='POST', body=body)
+    if status == 200 and isinstance(data, dict):
+        new_token = data.get("access_token")
+        expires_in = data.get("expires_in")
+        if new_token and expires_in:
+            # Return new token and expiry in milliseconds
+            return new_token, int((time.time() + expires_in) * 1000)
+    return None, None
+
 def get_gemini_usage():
     oauth_path = os.path.expanduser("~/.gemini/oauth_creds.json")
     creds = load_json(oauth_path)
 
     access_token = None
+    refresh_token = None
     has_oauth_creds = bool(creds and isinstance(creds, dict))
+    
     if creds and isinstance(creds, dict):
         access_token = creds.get("access_token")
+        refresh_token = creds.get("refresh_token")
         expiry = creds.get("expiry_date")
+        
         if expiry and isinstance(expiry, (int, float)):
-            # Refresh via gcloud if token is expired or within 60s of expiry
+            # If token is expired or within 60s of expiry, try to refresh
             if (expiry / 1000) - time.time() < 60:
-                access_token = None
+                if refresh_token:
+                    new_token, new_expiry = refresh_gemini_token(refresh_token)
+                    if new_token:
+                        access_token = new_token
+                        # We don't save back to disk to avoid permission issues, 
+                        # just use it for this session.
+                    else:
+                        access_token = None
+                else:
+                    access_token = None
 
-    # Fall back to gcloud if Gemini OAuth token is missing or expired.
+    # Fall back to gcloud if Gemini OAuth token is missing or expired/refresh failed.
+    is_gcloud_token = False
     if not access_token:
         access_token = get_cli_access_token_from_gcloud()
+        is_gcloud_token = True
 
     if not access_token:
         return {
             "error": "Gemini auth missing",
-            "details": "Gemini OAuth token is missing/expired. Re-auth with `gemini` and rerun.",
+            "details": "Gemini OAuth token is missing/expired and gcloud fallback failed. Re-auth with `gemini` and rerun.",
         }
 
     headers = {
@@ -345,6 +390,18 @@ def get_gemini_usage():
     }
 
     project_id = os.environ.get("GOOGLE_CLOUD_PROJECT") or os.environ.get("GOOGLE_CLOUD_PROJECT_ID")
+    
+    # If using gcloud token, we MUST have a project ID to use as quota project
+    if not project_id and is_gcloud_token:
+        try:
+            proc = subprocess.run(["gcloud", "config", "get-value", "project"], capture_output=True, text=True, timeout=5)
+            if proc.returncode == 0:
+                project_id = proc.stdout.strip()
+        except:
+            pass
+
+    if project_id:
+        headers["X-Goog-User-Project"] = project_id
 
     load_body = {
         "metadata": {
@@ -353,7 +410,7 @@ def get_gemini_usage():
             "pluginType": "GEMINI",
         }
     }
-    # Only send project_id if it's explicitly set in env
+    # Only send project_id if it's explicitly set or found
     if project_id:
         load_body["cloudaicompanionProject"] = project_id
 
@@ -367,7 +424,10 @@ def get_gemini_usage():
     if status != 200 or not isinstance(load_resp, dict):
         details = f"HTTP {status}: {load_resp}"
         if status == 403 and "Application Default Credentials" in str(load_resp):
-            details = "API rejected token as Application Default Credentials (ADC). Run `gemini` once to refresh your session."
+            if is_gcloud_token:
+                details = "API rejected gcloud token as Application Default Credentials (ADC). Set GOOGLE_CLOUD_PROJECT or run `gemini` to refresh session."
+            else:
+                details = "API rejected token as Application Default Credentials (ADC). Run `gemini` once to refresh your session."
         return {"error": "Gemini usage fetch failed", "details": details}
 
     if not project_id:
