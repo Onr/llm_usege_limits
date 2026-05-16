@@ -35,6 +35,20 @@ GEMINI_TIERS = {
     "Pro": ["gemini-2.5-pro", "gemini-3-pro-preview"],
 }
 
+PROVIDER_ORDER = ["claude", "gemini", "kilo", "copilot", "openai"]
+PROVIDER_ALIASES = {
+    "claude": "claude",
+    "claude-code": "claude",
+    "gemini": "gemini",
+    "kilo": "kilo",
+    "kilo-code": "kilo",
+    "copilot": "copilot",
+    "github": "copilot",
+    "github-copilot": "copilot",
+    "openai": "openai",
+    "codex": "openai",
+}
+
 # --- Utility Functions ---
 
 def format_delta(delta):
@@ -65,23 +79,90 @@ def shorten_error(text, max_len=140):
         return text
     return text[: max_len - 3] + "..."
 
+def coerce_float(value, default=0.0):
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return default
+        text = text.replace(",", "")
+        if text.endswith("%"):
+            text = text[:-1].strip()
+        try:
+            return float(text)
+        except ValueError:
+            match = re.search(r"-?\d+(?:\.\d+)?", text)
+            if match:
+                try:
+                    return float(match.group(0))
+                except ValueError:
+                    return default
+        return default
+    try:
+        return float(value)
+    except Exception:
+        return default
+
+def coerce_int(value, default=0):
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    num = coerce_float(value, None)
+    return default if num is None else int(num)
+
+def clamp_pct(value):
+    pct = coerce_float(value, 0.0)
+    if pct < 0:
+        return 0.0
+    if pct > 100:
+        return 100.0
+    return pct
+
+def normalize_providers(values):
+    if not values:
+        return list(PROVIDER_ORDER), []
+    selected = []
+    unknown = []
+    for value in values:
+        for part in str(value).split(","):
+            name = part.strip().lower()
+            if not name:
+                continue
+            canonical = PROVIDER_ALIASES.get(name)
+            if not canonical:
+                unknown.append(name)
+                continue
+            if canonical not in selected:
+                selected.append(canonical)
+    if not selected and not unknown:
+        selected = list(PROVIDER_ORDER)
+    return selected, unknown
+
 def extract_usage_stat(stats):
     if not stats: return 0, None
     used = stats.get("utilization")
     if used is None:
         used = stats.get("percentage")
-        if used is not None and isinstance(used, (int, float)) and used <= 1.0:
+        used = coerce_float(used, 0.0)
+        if used <= 1.0:
             used *= 100
-    used = used or 0
+    else:
+        used = coerce_float(used, 0.0)
     reset_at = stats.get("resets_at") or stats.get("reset_at")
     return used, reset_at
 
 def get_status_color(pct):
+    pct = clamp_pct(pct)
     if pct >= 90: return 'red'
     if pct >= 70: return 'yellow'
     return 'green'
 
 def draw_progress_bar(pct, width=20):
+    pct = clamp_pct(pct)
     filled = int(width * pct / 100)
     bar = "█" * filled + "░" * (width - filled)
     color = get_status_color(pct)
@@ -139,7 +220,62 @@ def get_cli_access_token_from_gcloud():
         pass
     return None
 
+def get_claude_usage_via_cli():
+    claude_bin = shutil.which("claude")
+    if not claude_bin:
+        return None, "claude CLI not found in PATH"
+    try:
+        proc = subprocess.run(
+            [claude_bin, "-p", "--output-format", "json", "/usage"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+    except Exception as e:
+        return None, str(e)
+
+    stdout = (proc.stdout or "").strip()
+    stderr = (proc.stderr or "").strip()
+    message = None
+
+    for line in reversed(stdout.splitlines()):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            payload = json.loads(line)
+        except Exception:
+            continue
+        if isinstance(payload, dict):
+            result = payload.get("result")
+            if isinstance(result, str) and result.strip():
+                message = result.strip()
+                break
+
+    if not message and stdout:
+        message = stdout.splitlines()[-1].strip()
+
+    if message:
+        return {"message": message}, None
+
+    details = stderr or stdout or f"exit code {proc.returncode}"
+    return None, details
+
 # --- Claude (Claude Code) ---
+
+def get_claude_version():
+    claude_bin = shutil.which("claude")
+    if not claude_bin:
+        return "2.1.143" # Fallback
+    try:
+        proc = subprocess.run([claude_bin, "--version"], capture_output=True, text=True, timeout=5)
+        if proc.returncode == 0:
+            match = re.search(r"(\d+\.\d+\.\d+)", proc.stdout)
+            if match:
+                return match.group(1)
+    except Exception:
+        pass
+    return "2.1.143"
 
 def get_claude_usage():
     creds = load_json(os.path.expanduser("~/.claude/.credentials.json"))
@@ -149,39 +285,30 @@ def get_claude_usage():
     if not token:
         return {"error": "Claude auth missing", "details": "No Claude Code OAuth token found"}
 
-    # Try API endpoints first.
-    urls = [
-        "https://api.anthropic.com/api/oauth/usage",
-        "https://api.anthropic.com/v1/oauth/usage",
-        "https://api.anthropic.com/api/v1/oauth/usage",
-        "https://claude.ai/api/usage",
-    ]
+    version = get_claude_version()
     headers = {
         "Authorization": f"Bearer {token}",
         "Accept": "application/json",
-        "User-Agent": "claude-code",
+        "User-Agent": f"claude-code/{version}",
         "Content-Type": "application/json",
-        "anthropic-beta": "oauth-2025-04-20,claude-code-20250219",
-        "anthropic-version": "2023-06-01",
+        "anthropic-beta": "oauth-2025-04-20",
     }
     last_error = None
-    for url in urls:
-        status, data = http_request(url, headers=headers)
-        if status == 200 and isinstance(data, dict):
-            # Normalize flat response if needed
-            if "session" in data and "five_hour" not in data:
-                data = {
-                    "five_hour": {
-                        "utilization": data.get("session"),
-                        "resets_at": data.get("session_reset_at")
-                    },
-                    "seven_day": {
-                        "utilization": data.get("seven_day"),
-                        "resets_at": data.get("seven_day_reset_at")
-                    }
-                }
-            return {"status": "ok", "data": data}
-        last_error = f"HTTP {status}: {data}"
+    
+    url = "https://api.anthropic.com/api/oauth/usage"
+    status, data = http_request(url, headers=headers)
+    if status == 200 and isinstance(data, dict):
+        return {"status": "ok", "data": data}
+    last_error = f"HTTP {status}: {data}"
+
+    cli_data, cli_error = get_claude_usage_via_cli()
+    if cli_data:
+        return {"status": "ok", "data": cli_data}
+    if cli_error:
+        if last_error:
+            last_error = f"{last_error}; CLI fallback: {cli_error}"
+        else:
+            last_error = f"CLI fallback: {cli_error}"
     return {"error": "Claude usage unavailable", "details": last_error or "No response"}
 
 # --- Gemini CLI ---
@@ -213,6 +340,7 @@ def get_gemini_usage():
     headers = {
         "Authorization": f"Bearer {access_token}",
         "Content-Type": "application/json",
+        "User-Agent": "GeminiCLI/1.0",
     }
 
     project_id = os.environ.get("GOOGLE_CLOUD_PROJECT") or os.environ.get("GOOGLE_CLOUD_PROJECT_ID")
@@ -236,7 +364,10 @@ def get_gemini_usage():
     )
 
     if status != 200 or not isinstance(load_resp, dict):
-        return {"error": "Gemini usage fetch failed", "details": f"HTTP {status}: {load_resp}"}
+        details = f"HTTP {status}: {load_resp}"
+        if status == 403 and "Application Default Credentials" in str(load_resp):
+            details += ". Hint: API rejects gcloud tokens. Run `gemini` once to refresh your session."
+        return {"error": "Gemini usage fetch failed", "details": details}
 
     if not project_id:
         project_id = load_resp.get("cloudaicompanionProject")
@@ -271,8 +402,11 @@ def get_gemini_usage():
 def get_openai_usage():
     auth = load_json(os.path.expanduser("~/.codex/auth.json"))
     token = None
+    account_id = None
     if auth and isinstance(auth, dict):
-        token = (auth.get("tokens") or {}).get("access_token")
+        tokens = auth.get("tokens") or {}
+        token = tokens.get("access_token")
+        account_id = tokens.get("account_id")
     if not token:
         return {"error": "OpenAI auth missing", "hint": "No Codex access token found"}
 
@@ -283,7 +417,11 @@ def get_openai_usage():
         "Origin": "https://chatgpt.com",
         "Referer": "https://chatgpt.com/",
     }
+    if account_id:
+        headers["ChatGPT-Account-Id"] = str(account_id)
     urls = [
+        "https://chatgpt.com/backend-api/wham/usage",
+        "https://chat.openai.com/backend-api/wham/usage",
         "https://chatgpt.com/backend-api/codex/usage",
         "https://chatgpt.com/api/codex/usage",
     ]
@@ -299,8 +437,27 @@ def get_openai_usage():
 # --- Kilo (Kilo Code) ---
 
 def get_kilo_usage():
+    kilo_bin = shutil.which("kilo")
+    
+    # Fallback search if not in PATH
+    if not kilo_bin:
+        search_paths = [
+            os.path.expanduser("~/.local/bin/kilo"),
+            os.path.expanduser("~/.nvm/versions/node/*/bin/kilo"),
+            "/usr/local/bin/kilo",
+        ]
+        import glob
+        for p in search_paths:
+            matches = glob.glob(p)
+            if matches:
+                kilo_bin = matches[0]
+                break
+
+    if not kilo_bin:
+        return {"error": "Kilo CLI not found", "details": "Install with `npm install -g @kilocode/cli`"}
+
     try:
-        proc = subprocess.run(["kilo", "stats", "--days", "1"], capture_output=True, text=True, timeout=20)
+        proc = subprocess.run([kilo_bin, "stats", "--days", "1"], capture_output=True, text=True, timeout=20)
         if proc.returncode == 0:
             # Parse output for cost or messages
             output = proc.stdout
@@ -320,6 +477,48 @@ def get_kilo_usage():
 
 _COPILOT_USAGE_CACHE = {"at": 0.0, "value": None}
 
+def _parse_copilot_usage(output):
+    plain = output or ""
+    plain = re.sub(r"\x1b\][^\x07]*(?:\x07|\x1b\\)", "", plain)      # OSC
+    plain = re.sub(r"\x1bP.*?\x1b\\", "", plain, flags=re.S)         # DCS
+    plain = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", plain)          # CSI
+    plain = plain.replace("\r", "\n")
+
+    m = re.findall(r"Requests\s*:?\s*(\d+)\s+Premium(?:\s*\(([^)]+)\))?", plain, flags=re.I)
+    if m:
+        usage, elapsed = m[-1][0], (m[-1][1] or "")
+        return {
+            "status": "ok",
+            "usage": usage,
+            "limit": "300 (est.)",
+            "elapsed": elapsed,
+        }, plain
+
+    m = re.findall(r"Requests\s*:?\s*(\d+)", plain, flags=re.I)
+    if m:
+        return {
+            "status": "ok",
+            "usage": m[-1],
+            "limit": "300 (est.)",
+            "elapsed": "",
+        }, plain
+
+    m = re.findall(r"Remaining\s+reqs\.\s*:?\s*([0-9]+(?:\.[0-9]+)?)%", plain, flags=re.I)
+    if m:
+        remaining_pct = clamp_pct(m[-1])
+        used_pct = clamp_pct(100.0 - remaining_pct)
+        limit = 300
+        used_estimate = int(round((used_pct / 100.0) * limit))
+        return {
+            "status": "ok",
+            "usage": used_estimate,
+            "limit": f"{limit} (est.)",
+            "elapsed": "",
+            "remaining_pct": remaining_pct,
+            "used_pct": used_pct,
+        }, plain
+
+    return None, plain
 
 def _run_copilot_slash_usage(timeout_s=25):
     copilot_bin = shutil.which("copilot")
@@ -362,7 +561,6 @@ def _run_copilot_slash_usage(timeout_s=25):
             pass
 
     buf = bytearray()
-    sent_usage = False
     sent_exit = False
     start = time.time()
 
@@ -394,12 +592,15 @@ def _run_copilot_slash_usage(timeout_s=25):
                 if chunk:
                     buf.extend(chunk)
 
-            # Copilot may take a few seconds to load its environment; wait a bit before sending.
-            ready = (b"Environment loaded" in buf) or ((time.time() - start) > 8)
-            if not sent_usage and ready:
-                sent_usage = send("/usage")
-
-            if sent_usage and (not sent_exit) and (b"Requests" in buf and b"Premium" in buf):
+            now = time.time()
+            has_usage_summary = (b"Requests" in buf and b"Premium" in buf) or (b"Remaining reqs." in buf)
+            if (not sent_exit) and has_usage_summary:
+                sent_exit = send("/exit")
+            elif (not sent_exit) and (now - start) > 12:
+                # Newer Copilot builds already show "Remaining reqs." on startup.
+                # If it doesn't show up quickly, try the slash command once.
+                send("/usage")
+                send("")
                 sent_exit = send("/exit")
 
             if child_exited():
@@ -446,26 +647,15 @@ def get_copilot_usage():
         return cached
 
     try:
-        output, err = _run_copilot_slash_usage(timeout_s=25)
-        if err:
-            result = {"error": "Copilot usage unavailable", "details": err}
-        else:
-            # Extract: "Requests  <N> Premium (14s)"
-            plain = output or ""
-            # Strip common terminal control sequences (CSI/OSC/DCS) so regex sees the text.
-            plain = re.sub(r"\x1b\][^\x07]*(?:\x07|\x1b\\)", "", plain)  # OSC
-            plain = re.sub(r"\x1bP.*?\x1b\\", "", plain, flags=re.S)        # DCS
-            plain = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", plain)          # CSI
-            plain = plain.replace("\r", "\n")
-            m = re.findall(r"Requests\s*:?\s*(\d+)\s+Premium(?:\s*\(([^)]+)\))?", plain)
-            if m:
-                usage, elapsed = m[-1][0], (m[-1][1] or "")
-                result = {
-                    "status": "ok",
-                    "usage": usage,
-                    "limit": "300 (est.)",
-                    "elapsed": elapsed,
-                }
+        output, err = _run_copilot_slash_usage(timeout_s=30)
+        plain = ""
+        result = None
+        if output:
+            result, plain = _parse_copilot_usage(output)
+
+        if not result:
+            if err:
+                result = {"error": "Copilot usage unavailable", "details": err}
             else:
                 result = {"error": "Copilot usage parse failed", "details": shorten_error(plain, 200)}
 
@@ -480,16 +670,23 @@ def get_copilot_usage():
 def print_header(title):
     print(f"\n{colorize(f'--- {title} ---', 'blue')}")
 
-def collect_usage():
-    return {
-        "claude": get_claude_usage(),
-        "gemini": get_gemini_usage(),
-        "kilo": get_kilo_usage(),
-        "copilot": get_copilot_usage(),
-        "openai": get_openai_usage(),
-    }
+def collect_usage(selected=None):
+    selected = selected or PROVIDER_ORDER
+    snapshot = {}
+    if "claude" in selected:
+        snapshot["claude"] = get_claude_usage()
+    if "gemini" in selected:
+        snapshot["gemini"] = get_gemini_usage()
+    if "kilo" in selected:
+        snapshot["kilo"] = get_kilo_usage()
+    if "copilot" in selected:
+        snapshot["copilot"] = get_copilot_usage()
+    if "openai" in selected:
+        snapshot["openai"] = get_openai_usage()
+    return snapshot
 
-def render_usage_lines(snapshot, checked_at, live=False, interval=30):
+def render_usage_lines(snapshot, checked_at, live=False, interval=30, selected=None):
+    selected = set(selected or PROVIDER_ORDER)
     lines = []
     title = "LLM Usage Monitor (Live)" if live else "LLM Usage Monitor"
     lines.append(colorize(title, "bold"))
@@ -498,79 +695,94 @@ def render_usage_lines(snapshot, checked_at, live=False, interval=30):
         lines.append(colorize(f"Auto-refresh: {interval}s  |  Ctrl+C to exit", "blue"))
 
     # Claude
-    lines.append("")
-    lines.append(colorize("--- Claude Code ---", "blue"))
-    claude = snapshot.get("claude", {})
-    if claude.get("status") == "ok":
-        data = claude["data"]
-        for window, label in [("five_hour", "5-Hour"), ("seven_day", "7-Day")]:
-            if stats := data.get(window):
-                used, reset_at = extract_usage_stat(stats)
-                reset = format_reset_time(reset_at)
-                lines.append(f"  {label:<8} [{draw_progress_bar(used)}] {used:>5.1f}% (Resets in {reset})")
-    else:
-        err = claude.get("error")
-        details = shorten_error(claude.get("details", ""))
-        lines.append(f"  {colorize(err, 'red')} ({details})")
+    if "claude" in selected:
+        lines.append("")
+        lines.append(colorize("--- Claude Code ---", "blue"))
+        claude = snapshot.get("claude", {})
+        if claude.get("status") == "ok":
+            data = claude["data"]
+            rendered = False
+            for window, label in [("five_hour", "5-Hour"), ("seven_day", "7-Day")]:
+                if stats := data.get(window):
+                    used, reset_at = extract_usage_stat(stats)
+                    reset = format_reset_time(reset_at)
+                    lines.append(f"  {label:<8} [{draw_progress_bar(used)}] {used:>5.1f}% (Resets in {reset})")
+                    rendered = True
+            if not rendered:
+                message = data.get("message")
+                if message:
+                    lines.append(f"  {message}")
+                else:
+                    lines.append("  Usage details are not currently available from Claude endpoints.")
+        else:
+            err = claude.get("error")
+            details = shorten_error(claude.get("details", ""))
+            lines.append(f"  {colorize(err, 'red')} ({details})")
 
     # Gemini
-    lines.append("")
-    lines.append(colorize("--- Gemini CLI ---", "blue"))
-    gemini = snapshot.get("gemini", {})
-    if gemini.get("status") == "ok":
-        lines.append(f"  Tier: {colorize(gemini.get('tier', 'Unknown'), 'bold')}")
-        buckets = gemini.get("buckets", [])
-        # Sort and limit to top 6 models to keep it clean
-        buckets.sort(key=lambda b: b.get("remainingFraction", 1))
-        for bucket in buckets[:6]:
-            model = bucket.get("modelId", "unknown").split("/")[-1]
-            rem = bucket.get("remainingFraction", 0)
-            used = (1 - rem) * 100
-            reset = format_reset_time(bucket.get("resetTime"))
-            lines.append(f"  {model:<8} [{draw_progress_bar(used)}] {used:>5.1f}% (Resets in {reset})")
-    else:
-        err = gemini.get("error")
-        details = shorten_error(gemini.get("details", ""))
-        lines.append(f"  {colorize(err, 'red')} ({details})")
+    if "gemini" in selected:
+        lines.append("")
+        lines.append(colorize("--- Gemini CLI ---", "blue"))
+        gemini = snapshot.get("gemini", {})
+        if gemini.get("status") == "ok":
+            lines.append(f"  Tier: {colorize(gemini.get('tier', 'Unknown'), 'bold')}")
+            buckets = gemini.get("buckets", [])
+            # Sort and limit to top 6 models to keep it clean
+            buckets.sort(key=lambda b: coerce_float(b.get("remainingFraction", 1), 1.0))
+            for bucket in buckets[:6]:
+                model = bucket.get("modelId", "unknown").split("/")[-1]
+                rem = coerce_float(bucket.get("remainingFraction", 0), 0.0)
+                rem = min(max(rem, 0.0), 1.0)
+                used = clamp_pct((1 - rem) * 100)
+                reset = format_reset_time(bucket.get("resetTime"))
+                lines.append(f"  {model:<8} [{draw_progress_bar(used)}] {used:>5.1f}% (Resets in {reset})")
+        else:
+            err = gemini.get("error")
+            details = shorten_error(gemini.get("details", ""))
+            lines.append(f"  {colorize(err, 'red')} ({details})")
 
     # Kilo
-    lines.append("")
-    lines.append(colorize("--- Kilo Code ---", "blue"))
-    kilo = snapshot.get("kilo", {})
-    if kilo.get("status") == "ok":
-        lines.append(f"  Last 24h: {colorize(kilo['messages'], 'bold')} messages, Cost: ${colorize(kilo['cost'], 'bold')}")
-    else:
-        lines.append(f"  {colorize(kilo['error'], 'red')} ({kilo.get('details', '')})")
+    if "kilo" in selected:
+        lines.append("")
+        lines.append(colorize("--- Kilo Code ---", "blue"))
+        kilo = snapshot.get("kilo", {})
+        if kilo.get("status") == "ok":
+            lines.append(f"  Last 24h: {colorize(kilo['messages'], 'bold')} messages, Cost: ${colorize(kilo['cost'], 'bold')}")
+        else:
+            lines.append(f"  {colorize(kilo['error'], 'red')} ({kilo.get('details', '')})")
 
     # Copilot
-    lines.append("")
-    lines.append(colorize("--- GitHub Copilot ---", "blue"))
-    copilot = snapshot.get("copilot", {})
-    if copilot.get("status") == "ok":
-        used = int(copilot['usage'])
-        limit = 300 # Assuming Pro limit
-        pct = (used / limit) * 100 if limit > 0 else 0
-        lines.append(f"  Session  [{draw_progress_bar(pct)}] {used}/{limit} Premium Requests (Est.)")
-    else:
-        lines.append(f"  {colorize(copilot['error'], 'red')} ({copilot.get('details', '')})")
+    if "copilot" in selected:
+        lines.append("")
+        lines.append(colorize("--- GitHub Copilot ---", "blue"))
+        copilot = snapshot.get("copilot", {})
+        if copilot.get("status") == "ok":
+            used = coerce_int(copilot.get("usage", 0), 0)
+            limit = 300 # Assuming Pro limit
+            pct = (used / limit) * 100 if limit > 0 else 0
+            lines.append(f"  Session  [{draw_progress_bar(pct)}] {used}/{limit} Premium Requests (Est.)")
+        else:
+            lines.append(f"  {colorize(copilot['error'], 'red')} ({copilot.get('details', '')})")
 
     # OpenAI
-    lines.append("")
-    lines.append(colorize("--- OpenAI Codex ---", "blue"))
-    openai = snapshot.get("openai", {})
-    if openai.get("status") == "ok":
-        data = openai["data"]
-        plan = data.get("plan_type", "Unknown")
-        lines.append(f"  Plan: {colorize(plan, 'bold')}")
-        rl = data.get("rate_limit", {})
-        for window, label in [("primary_window", "Primary"), ("secondary_window", "Secondary")]:
-            if stats := rl.get(window):
-                used = stats.get('used_percent', 0)
-                reset_secs = stats.get('reset_after_seconds', 0)
-                reset = format_delta(timedelta(seconds=reset_secs))
-                lines.append(f"  {label:<8} [{draw_progress_bar(used)}] {used:>5}% (Resets in {reset})")
-    else:
-        lines.append(f"  {colorize(openai['error'], 'red')} ({shorten_error(openai.get('hint', ''))})")
+    if "openai" in selected:
+        lines.append("")
+        lines.append(colorize("--- OpenAI Codex ---", "blue"))
+        openai = snapshot.get("openai", {})
+        if openai.get("status") == "ok":
+            data = openai["data"]
+            plan = data.get("plan_type", "Unknown")
+            lines.append(f"  Plan: {colorize(plan, 'bold')}")
+            rl = data.get("rate_limit", {})
+            for window, label in [("primary_window", "Primary"), ("secondary_window", "Secondary")]:
+                if stats := rl.get(window):
+                    used = clamp_pct(coerce_float(stats.get("used_percent", 0), 0.0))
+                    reset_secs = stats.get('reset_after_seconds', 0)
+                    reset = format_delta(timedelta(seconds=reset_secs))
+                    used_disp = int(round(used))
+                    lines.append(f"  {label:<8} [{draw_progress_bar(used)}] {used_disp:>5}% (Resets in {reset})")
+        else:
+            lines.append(f"  {colorize(openai['error'], 'red')} ({shorten_error(openai.get('hint', ''))})")
 
     lines.append("")
     lines.append("=" * 50)
@@ -614,7 +826,12 @@ def claude_card(snapshot):
         reset = format_reset_time(reset_at)
         out.append(f"{label:<2} [{draw_progress_bar(used, width=12)}] {used:>5.1f}%")
         out.append(f"Reset: {reset}")
-    return out or ["No usage data"]
+    if out:
+        return out
+    message = data.get("message")
+    if message:
+        return [shorten_error(message, 48)]
+    return ["No usage data"]
 
 def gemini_card(snapshot):
     gemini = snapshot.get("gemini", {})
@@ -625,8 +842,9 @@ def gemini_card(snapshot):
     rows = []
     for bucket in buckets:
         model = bucket.get("modelId", "unknown").split("/")[-1].replace("_vertex", "")
-        rem = bucket.get("remainingFraction", 0)
-        used = (1 - rem) * 100
+        rem = coerce_float(bucket.get("remainingFraction", 0), 0.0)
+        rem = min(max(rem, 0.0), 1.0)
+        used = clamp_pct((1 - rem) * 100)
         rows.append((used, model, bucket.get("resetTime")))
     rows.sort(key=lambda x: x[0], reverse=True)
     for used, model, reset_time in rows[:6]:
@@ -647,7 +865,7 @@ def copilot_card(snapshot):
     copilot = snapshot.get("copilot", {})
     if copilot.get("status") != "ok":
         return [colorize("Error", "red"), shorten_error(copilot.get("details", ""), 48)]
-    used = int(copilot.get("usage", 0))
+    used = coerce_int(copilot.get("usage", 0), 0)
     limit = 300
     pct = (used / limit) * 100 if limit > 0 else 0
     return [
@@ -666,27 +884,33 @@ def openai_card(snapshot):
         stats = rl.get(window)
         if not stats:
             continue
-        used = stats.get("used_percent", 0)
+        used = clamp_pct(coerce_float(stats.get("used_percent", 0), 0.0))
         secs = stats.get("reset_after_seconds", 0)
         reset = format_delta(timedelta(seconds=secs))
-        out.append(f"{label:<9}[{draw_progress_bar(used, width=12)}] {used:>4}%")
+        used_disp = int(round(used))
+        out.append(f"{label:<9}[{draw_progress_bar(used, width=12)}] {used_disp:>4}%")
         out.append(f"Reset: {reset}")
     return out
 
-def render_live_columns(snapshot, checked_at, interval):
+def render_live_columns(snapshot, checked_at, interval, selected=None):
+    selected = set(selected or PROVIDER_ORDER)
     header = [
         colorize("LLM Usage Monitor (Live)", "bold"),
         f"Checked at: {checked_at}",
         colorize(f"Auto-refresh: {interval}s  |  Ctrl+C to exit", "blue"),
         "",
     ]
-    providers = [
-        ("Claude Code", claude_card(snapshot)),
-        ("Gemini CLI", gemini_card(snapshot)),
-        ("Kilo Code", kilo_card(snapshot)),
-        ("GitHub Copilot", copilot_card(snapshot)),
-        ("OpenAI Codex", openai_card(snapshot)),
-    ]
+    providers = []
+    if "claude" in selected:
+        providers.append(("Claude Code", claude_card(snapshot)))
+    if "gemini" in selected:
+        providers.append(("Gemini CLI", gemini_card(snapshot)))
+    if "kilo" in selected:
+        providers.append(("Kilo Code", kilo_card(snapshot)))
+    if "copilot" in selected:
+        providers.append(("GitHub Copilot", copilot_card(snapshot)))
+    if "openai" in selected:
+        providers.append(("OpenAI Codex", openai_card(snapshot)))
     term_width = shutil.get_terminal_size((140, 40)).columns
     min_card = 34
     cols = max(1, term_width // (min_card + 2))
@@ -706,19 +930,19 @@ def render_live_columns(snapshot, checked_at, interval):
         lines.append("")
     return lines
 
-def display_usage():
+def display_usage(selected=None):
     checked_at = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-    snapshot = collect_usage()
-    print("\n".join(render_usage_lines(snapshot, checked_at)))
+    snapshot = collect_usage(selected)
+    print("\n".join(render_usage_lines(snapshot, checked_at, selected=selected)))
     print("")
 
-def display_live(interval=30):
+def display_live(interval=30, selected=None):
     try:
         print("\033[?25l", end="", flush=True)  # Hide cursor
         while True:
             checked_at = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-            snapshot = collect_usage()
-            lines = render_live_columns(snapshot, checked_at, int(interval))
+            snapshot = collect_usage(selected)
+            lines = render_live_columns(snapshot, checked_at, int(interval), selected=selected)
             print("\033[2J\033[H", end="")  # Clear screen + home
             print("\n".join(lines), flush=True)
             time.sleep(interval)
@@ -731,13 +955,22 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="LLM usage monitor")
     parser.add_argument("--live", action="store_true", help="Enable live updating terminal dashboard")
     parser.add_argument("--interval", type=float, default=30, help="Refresh interval in seconds for --live mode")
+    parser.add_argument("--provider", action="append", default=[], help="Limit output to provider(s). Repeatable or comma-separated.")
+    parser.add_argument("providers", nargs="*", help="Provider filter (e.g. openai, claude).")
     args = parser.parse_args()
+    selected, unknown = normalize_providers(args.provider + args.providers)
+    if unknown:
+        unknown_list = ", ".join(sorted(set(unknown)))
+        valid_list = ", ".join(PROVIDER_ORDER)
+        print(f"Unknown provider(s): {unknown_list}")
+        print(f"Valid providers: {valid_list}")
+        sys.exit(2)
 
     try:
         if args.live:
-            display_live(max(2, args.interval))
+            display_live(max(2, args.interval), selected=selected)
         else:
-            display_usage()
+            display_usage(selected=selected)
     except KeyboardInterrupt:
         print("\nAborted.")
         sys.exit(1)

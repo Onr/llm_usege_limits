@@ -1,6 +1,6 @@
 #!/bin/bash
 # Wrapper to run the LLM Usage Monitor
-# Usage: ./limit-display.sh [--live] [--interval SECONDS]
+# Usage: ./limit-display.sh [provider] [--live] [--interval SECONDS] [--provider NAME]
 
 # Determine the directory where this script is located
 DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
