@@ -956,6 +956,7 @@ if __name__ == "__main__":
     parser.add_argument("--live", action="store_true", help="Enable live updating terminal dashboard")
     parser.add_argument("--interval", type=float, default=30, help="Refresh interval in seconds for --live mode")
     parser.add_argument("--provider", action="append", default=[], help="Limit output to provider(s). Repeatable or comma-separated.")
+    parser.add_argument("--json", action="store_true", help="Output usage data as JSON")
     parser.add_argument("providers", nargs="*", help="Provider filter (e.g. openai, claude).")
     args = parser.parse_args()
     selected, unknown = normalize_providers(args.provider + args.providers)
@@ -967,7 +968,10 @@ if __name__ == "__main__":
         sys.exit(2)
 
     try:
-        if args.live:
+        if args.json:
+            snapshot = collect_usage(selected)
+            print(json.dumps(snapshot, indent=2))
+        elif args.live:
             display_live(max(2, args.interval), selected=selected)
         else:
             display_usage(selected=selected)
