@@ -71,7 +71,7 @@ def format_delta(delta):
 def colorize(text, color):
     return f"{COLORS[color]}{text}{COLORS['reset']}"
 
-def shorten_error(text, max_len=140):
+def shorten_error(text, max_len=256):
     if not text:
         return ""
     text = str(text).replace("\n", " ").strip()
@@ -341,6 +341,7 @@ def get_gemini_usage():
         "Authorization": f"Bearer {access_token}",
         "Content-Type": "application/json",
         "User-Agent": "GeminiCLI/1.0",
+        "X-Goog-Api-Client": "cloud-code-gemini-cli/1.0",
     }
 
     project_id = os.environ.get("GOOGLE_CLOUD_PROJECT") or os.environ.get("GOOGLE_CLOUD_PROJECT_ID")
@@ -352,9 +353,9 @@ def get_gemini_usage():
             "pluginType": "GEMINI",
         }
     }
+    # Only send project_id if it's explicitly set in env
     if project_id:
         load_body["cloudaicompanionProject"] = project_id
-        load_body["metadata"]["duetProject"] = project_id
 
     status, load_resp = http_request(
         "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
@@ -366,7 +367,7 @@ def get_gemini_usage():
     if status != 200 or not isinstance(load_resp, dict):
         details = f"HTTP {status}: {load_resp}"
         if status == 403 and "Application Default Credentials" in str(load_resp):
-            details += ". Hint: API rejects gcloud tokens. Run `gemini` once to refresh your session."
+            details = "API rejected token as Application Default Credentials (ADC). Run `gemini` once to refresh your session."
         return {"error": "Gemini usage fetch failed", "details": details}
 
     if not project_id:
